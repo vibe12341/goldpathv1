@@ -3,6 +3,7 @@ import { Ambulance, Briefcase, CloudRain, Hospital as HospitalIcon, Layers, Loca
 import { AnimatedCircularProgressBar } from '@/components/ui/animated-circular-progress-bar'
 import { AnimatedShinyText } from '@/components/ui/animated-shiny-text'
 import { Badge } from '@/components/ui/badge'
+import { buttonVariants } from '@/components/ui/button'
 import { Drawer, DrawerHeader, DrawerPanel, DrawerPopup, DrawerTitle } from '@/components/ui/drawer'
 import { DynamicContainer, DynamicIsland, DynamicIslandProvider, useDynamicIslandSize } from '@/components/ui/dynamic-island'
 import { FloatingPanelBody, FloatingPanelContent, FloatingPanelRoot, FloatingPanelTrigger } from '@/components/ui/floating-panel'
@@ -11,8 +12,8 @@ import { toastManager } from '@/components/ui/toast'
 import CountUp from '@/components/CountUp'
 import HoldButton from '@/components/kokonutui/hold-button'
 import {
-  getForecast, getHospital, getHospitals, getWeather, HttpError, planRoute, recheckRoute,
-  type Forecast, type Hospital, type HospitalLabels, type RouteResponse, type Trip, type Weather,
+  getForecast, getHospital, getHospitals, getTraining, getWeather, HttpError, planRoute, recheckRoute, trainDemo,
+  type Forecast, type Hospital, type HospitalLabels, type RouteResponse, type TrainStatus, type Trip, type Weather,
 } from './api'
 import { HospitalList, HospitalPanel } from './Hospitals'
 import { Patient } from './Patient'
@@ -98,6 +99,32 @@ function RailButton({ label, count, onClick, children }: { label: string; count?
   )
 }
 
+/** Demo: learn bus speeds on the drives from here to the 5 nearest hospitals, for 30 minutes. */
+function DemoTrain({ at }: { at: [number, number] | null }) {
+  const [st, setSt] = useState<TrainStatus | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  usePoll(async () => setSt(await getTraining()), 30_000, [])
+  const training = st?.state === 'training'
+  const start = () => {
+    if (!at) return
+    setError(null)
+    trainDemo(at, 30).then(setSt, (e) => setError(e instanceof HttpError ? e.message : 'Could not start training'))
+  }
+  return (
+    <div className="space-y-1 border-t pt-3">
+      <button type="button" disabled={!at || training} onClick={start} className={buttonVariants({ variant: 'outline', size: 'sm', className: 'h-auto w-full py-1.5 whitespace-normal' })}>
+        {training ? `Training… ${st.minutes_left} min left` : 'Train routes from here (30 min)'}
+      </button>
+      {!at && <p className="text-xs text-zinc-500">Needs a GPS position</p>}
+      {st && st.state !== 'idle' && <p className="text-xs text-zinc-500">{st.segments_learned} roads learned from {st.samples} bus readings</p>}
+      {st?.hospitals?.map((h) => (
+        <p key={h.id} className="truncate text-xs text-zinc-500">{h.name}: {h.segments_with_bus_data} measured, {h.segments_estimated} estimated of {h.road_segments} roads</p>
+      ))}
+      {error && <p role="alert" className="text-xs text-red-600">{error}</p>}
+    </div>
+  )
+}
+
 function Vehicle() {
   const [fix, setFix] = useState<Fix | null>(null)
   const [gpsError, setGpsError] = useState<string | null>(HAS_GPS ? null : 'This browser cannot share location')
@@ -110,6 +137,7 @@ function Vehicle() {
   const [forecast, setForecast] = useState<Forecast | null>(null)
   const [follow, setFollow] = useState(true)
   const [showTraffic, setShowTraffic] = useState(false)
+  const [showBuses, setShowBuses] = useState(false)
   const [showAlt, setShowAlt] = useState(true)
   const [open, setOpen] = useState<'trip' | 'weather' | 'hospitals' | 'patient' | null>(null)
   const [needs, setNeeds] = useState<string[]>(() => stored('gp_needs', ['emergency']))
@@ -121,6 +149,7 @@ function Vehicle() {
   const [selected, setSelected] = useState<Hospital | null>(null)
   const [patient, setPatient] = useState<string | null>(null) // recorded conditions, memory only: never stored or sent
   const [patientKey, setPatientKey] = useState(0)
+  const [startOnPick, setStartOnPick] = useState(false) // Hold to start on a pin asked for the patient: the hospital chosen starts the trip
   const [anchor, setAnchor] = useState<Fix | null>(null) // GPS position the hospital list was measured from
   const anchorRef = useRef<Fix | null>(null)
   const [viewAnchor, setViewAnchor] = useState<{ lat: number; lon: number } | null>(null) // map centre, when GPS can't be used
@@ -300,11 +329,13 @@ function Vehicle() {
     setOpen(null)
     setRoute(null)
     setRouteError(null)
-    setFollow(false)
-    setTrip({ destination: h.destination, label: h.name, hospital_id: h.id, started: false, created_at: new Date().toISOString() })
+    setFollow(startOnPick)
+    setStartOnPick(false)
+    setTrip({ destination: h.destination, label: h.name, hospital_id: h.id, started: startOnPick, created_at: new Date().toISOString() })
   }
 
   function clearTrip() {
+    setStartOnPick(false)
     setTrip(null)
     setRoute(null)
     setRouteError(null)
@@ -316,6 +347,7 @@ function Vehicle() {
       toastManager.add({ title: 'Trip in progress', description: 'Cancel it before choosing a new destination', type: 'warning' })
       return
     }
+    setStartOnPick(false)
     setRoute(null)
     setRouteError(null)
     setFollow(false) // let the preview show the whole route
@@ -336,19 +368,20 @@ function Vehicle() {
   const action = !trip ? null
     : trip.started
       ? { key: 'arrive', label: 'Hold on arrival', done: 'Arrived', variant: 'green' as const, icon: MapPinCheck, run: () => {
-          const pickup = !trip.hospital_id
           clearTrip()
-          toastManager.add({ title: 'Arrived', description: pickup ? 'Describe the patient to pick a hospital' : 'Trip finished', type: 'success' })
-          if (pickup) setOpen('patient') // at the scene: the next question is which hospital
-          else {
-            setPatient(null) // handed over: the next pickup starts with a blank record
-            setPatientKey((k) => k + 1)
-          }
+          toastManager.add({ title: 'Arrived', description: 'Trip finished', type: 'success' })
+          setPatient(null) // handed over: the next trip starts with a blank record
+          setPatientKey((k) => k + 1)
         } }
-      : { key: 'start', label: 'Hold to start', done: 'En route', variant: 'red' as const, icon: Siren, run: () => {
-          setTrip({ ...trip, started: true })
-          setFollow(true)
-        } }
+      : !trip.hospital_id
+        ? { key: 'start', label: 'Hold to start', done: 'Choose hospital', variant: 'red' as const, icon: Siren, run: () => {
+            setStartOnPick(true) // the patient decides the hospital before any driving starts
+            setOpen('patient')
+          } }
+        : { key: 'start', label: 'Hold to start', done: 'En route', variant: 'red' as const, icon: Siren, run: () => {
+            setTrip({ ...trip, started: true })
+            setFollow(true)
+          } }
 
   const speed = Math.round(fix?.speed_kph ?? 0)
 
@@ -361,6 +394,7 @@ function Vehicle() {
         route={route}
         destination={trip?.destination ?? null}
         showTraffic={showTraffic}
+        showBuses={showBuses}
         showAlternatives={showAlt}
         onPick={pick}
         hospitals={hospitals ?? []}
@@ -399,7 +433,9 @@ function Vehicle() {
                   free → jammed · no-data roads hidden
                 </p>
               )}
+              <label className="flex items-center justify-between text-sm">Live BMTC buses<Switch checked={showBuses} onCheckedChange={setShowBuses} /></label>
               <label className="flex items-center justify-between text-sm">Alternative routes<Switch checked={showAlt} onCheckedChange={setShowAlt} /></label>
+              <DemoTrain at={fix && [fix.lat, fix.lon]} />
             </FloatingPanelBody>
           </FloatingPanelContent>
         </FloatingPanelRoot>
@@ -498,7 +534,6 @@ function Vehicle() {
                 <p className="text-sm">
                   Now: <strong>{weather.rain_mm_h > 0 ? `${weather.rain_mm_h.toFixed(1)} mm/h rain` : 'dry'}</strong>
                   {weather.temperature_c != null && ` · ${Math.round(weather.temperature_c)} °C`}
-                  {(weather.source === 'mock' || weather.source === 'simulated') && <Badge variant="warning" className="ml-2">Simulated</Badge>}
                   {weather.offline && <Badge variant="warning" className="ml-2">Saved, no signal</Badge>}
                 </p>
                 {rainy && <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">Rain expected. Routes avoid flood-prone roads while it rains.</p>}

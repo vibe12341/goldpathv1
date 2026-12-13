@@ -72,5 +72,14 @@ export const getHospital = (id: string, at: [number, number] | null) =>
   req<HospitalLabels & { hospital: Hospital }>(`${PREDICT}/v1/hospitals/${encodeURIComponent(id)}${at ? `?lat=${at[0]}&lon=${at[1]}` : ''}`)
 
 /** bbox = [south, west, north, east]. Grey (not enough data) roads are left out: drawn, they cover every road and hide real congestion. */
+export type Bus = { bus_no: string; route_name: string | null; lat: number; lon: number; timestamp: string; halted: boolean; speed_kph: number | null }
+export const getBuses = () => req<{ generated_at: string; mode: string; buses: Bus[] }>(`${BACKEND}/api/buses`)
+export type TrainStatus = {
+  state: 'idle' | 'training' | 'done' | 'trained'; trained_at: string | null; segments_learned: number; samples: number; minutes_left?: number
+  hospitals?: { id: string; name: string; eta_min: number; road_segments: number; segments_with_bus_data: number; segments_estimated: number }[]
+}
+export const getTraining = () => req<TrainStatus>(`${PREDICT}/v1/demo/train`)
+export const trainDemo = (origin: [number, number], minutes: number) =>
+  req<TrainStatus>(`${PREDICT}/v1/demo/train`, { method: 'POST', body: JSON.stringify({ origin, minutes }) })
 export const getHeatmap = (bbox: [number, number, number, number]) =>
   req<{ data_source: string; stale: boolean; segments: HeatSegment[] }>(`${PREDICT}/v1/heatmap?horizon_min=0&hide_grey=true&bbox=${bbox.join(',')}`)

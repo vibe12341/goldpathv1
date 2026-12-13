@@ -1,4 +1,5 @@
 import express from 'express'
+import type { BmtcFeed } from './bmtc.ts'
 import { CITY_LAT, CITY_LON, haversineM, type RoadGraph, type SegmentPrediction } from './graph.ts'
 
 const OPEN_METEO_URL = 'https://api.open-meteo.com/v1/forecast'
@@ -22,7 +23,7 @@ export interface WeatherForecast {
   }[]
 }
 
-const CORRIDORS = [
+export const CORRIDORS = [
   {
     corridor_id: 'orr-sb-kr',
     name: 'Outer Ring Road (Silk Board - KR Puram)',
@@ -247,6 +248,7 @@ export function createBackendRouter(
   weather: WeatherStore,
   getGraph: () => RoadGraph,
   getPredictions: () => Map<string, SegmentPrediction>,
+  getBmtc: () => BmtcFeed,
 ) {
   const router = express.Router()
   const watched = new Map<string, { coords: [number, number][]; expiresAt: number }>()
@@ -257,24 +259,19 @@ export function createBackendRouter(
 
   router.get('/api/status', (_req, res) => {
     const now = new Date().toISOString()
+    const bmtc = getBmtc()
+    const live = bmtc.speeds()
     res.json({
       generated_at: now,
       sources: {
-        bmtc: {
-          last_success: now,
-          last_attempt: now,
-          last_error: null,
-          records_last_run: getGraph().edges.length,
-          mode: 'mock',
-          fresh: true,
-        },
+        bmtc: { ...bmtc.status, fresh: !!bmtc.status.last_success && Date.now() - Date.parse(bmtc.status.last_success) < 120_000 },
         weather: weather.getStatus(),
         traffic_processing: {
           last_success: now,
           last_attempt: now,
           last_error: null,
-          records_last_run: getGraph().edges.length,
-          mode: 'mock',
+          records_last_run: live.size || getGraph().edges.length,
+          mode: live.size ? 'live' : 'mock',
           fresh: true,
         },
       },
@@ -300,6 +297,15 @@ export function createBackendRouter(
       return
     }
     const now = new Date().toISOString()
+    const live = getBmtc().fresh().filter((s) => s.t >= Date.parse(sinceParam))
+    if (live.length) {
+      res.json({
+        generated_at: now,
+        source: 'live',
+        observations: live.map((s) => ({ segment_id: s.segment_id, timestamp: new Date(s.t).toISOString(), speed_kph: Number(s.kph.toFixed(1)), n_samples: 1 })),
+      })
+      return
+    }
     const preds = getPredictions()
     const observations = [...preds.values()].slice(0, 250).map((p) => ({
       segment_id: p.segment_id,
@@ -314,7 +320,12 @@ export function createBackendRouter(
     const now = new Date().toISOString()
     const G = getGraph()
     const preds = getPredictions()
+    const live = getBmtc().corridorSpeeds()
     const corridors = CORRIDORS.map((c) => {
+      const l = live.get(c.corridor_id)
+      if (l) {
+        return { corridor_id: c.corridor_id, name: c.name, speed_kph: Number(l.kph.toFixed(1)), n_samples: l.n, n_buses: l.buses, updated_at: now, source: 'live' }
+      }
       const mid = c.polyline[Math.floor(c.polyline.length / 2)]
       const matched = G.edges.filter((e) => {
         const [lat, lon] = e.coords[0]
@@ -336,6 +347,12 @@ export function createBackendRouter(
       }
     })
     res.json({ generated_at: now, corridors })
+  })
+
+  // live BMTC buses (corridor routes only), for the map's bus layer
+  router.get('/api/buses', (_req, res) => {
+    const bmtc = getBmtc()
+    res.json({ generated_at: new Date().toISOString(), mode: bmtc.status.mode, buses: bmtc.buses() })
   })
 
   router.post('/api/traffic/watch', (req, res) => {

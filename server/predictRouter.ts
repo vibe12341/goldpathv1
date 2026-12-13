@@ -1,7 +1,9 @@
 import crypto from 'node:crypto'
 import express from 'express'
+import { BmtcFeed } from './bmtc.ts'
 import {
   buildBengaluruGraph,
+  congestionLevel,
   HORIZONS,
   nearestNode,
   nearestSegment,
@@ -12,7 +14,8 @@ import {
 } from './graph.ts'
 import { FACILITIES, loadVerified, mergeHospital, placeHospitals, SCHEMES, type PlacedHospital } from './hospitals.ts'
 import { etasFrom, findRoutes, referenceRoute, type ComputedRoute } from './routing.ts'
-import type { WeatherStore } from './weather.ts'
+import { Trainer } from './train.ts'
+import { CORRIDORS, type WeatherStore } from './weather.ts'
 
 const MAX_SNAP_M = 5000
 const MAX_ROUTES = 1000
@@ -33,13 +36,20 @@ export class PredictionState {
   preds = new Map<Horizon, Map<string, SegmentPrediction>>()
   lastUpdate = new Date()
   readonly routes = new Map<string, StoredRoute>()
+  readonly bmtc: BmtcFeed
+  readonly trainer = new Trainer()
   private readonly weather: WeatherStore
 
   constructor(weather: WeatherStore) {
     this.weather = weather
     this.G = buildBengaluruGraph(24)
     this.hospitals = placeHospitals(this.G)
+    this.bmtc = new BmtcFeed(this.G, CORRIDORS)
     this.refresh()
+    this.bmtc.start(() => {
+      this.trainer.record(this.bmtc.lastNew)
+      this.refresh()
+    })
   }
 
   refresh() {
@@ -48,13 +58,32 @@ export class PredictionState {
     for (const h of HORIZONS) {
       this.preds.set(h, predictHorizon(this.G, now, h, rain))
     }
+    // speeds learned in a demo training run, then live bus speeds, replace the model's guess for right now
+    const current = this.preds.get(0)!
+    for (const [sid, { kph }] of this.trainer.learned) {
+      const p = current.get(sid)
+      if (!p) continue
+      const speed = Math.max(3, kph)
+      current.set(sid, { ...p, speed_kph: Number(speed.toFixed(1)), confidence: 0.75, level: congestionLevel(speed, p.free_flow_kph, 0.75) })
+    }
+    for (const [sid, { kph }] of this.bmtc.speeds()) {
+      const p = current.get(sid)
+      if (!p) continue
+      const speed = Math.max(3, kph)
+      current.set(sid, { ...p, speed_kph: Number(speed.toFixed(1)), confidence: 0.9, level: congestionLevel(speed, p.free_flow_kph, 0.9) })
+    }
     this.lastUpdate = now
+  }
+
+  /** 'live' while buses were seen in the last 15 minutes; 'historical' with only trained speeds; else the model alone. */
+  dataSource(): 'live' | 'historical' | 'simulated' {
+    return this.bmtc.speeds().size ? 'live' : this.trainer.learned.size ? 'historical' : 'simulated'
   }
 
   meta() {
     return {
       generated_at: this.lastUpdate.toISOString(),
-      data_source: 'simulated' as const,
+      data_source: this.dataSource(),
       stale: false,
     }
   }
@@ -162,7 +191,7 @@ export function createPredictRouter(weather: WeatherStore) {
       graph_source: state.G.source,
       nodes: state.G.nodes.size,
       edges: state.G.edges.length,
-      data_source: 'simulated',
+      data_source: state.dataSource(),
       last_update: state.lastUpdate.toISOString(),
     })
   })
@@ -300,6 +329,26 @@ export function createPredictRouter(weather: WeatherStore) {
       if (err instanceof ApiError) res.status(err.status).json({ detail: err.message })
       else res.status(500).json({ detail: 'Re-routing failed' })
     }
+  })
+
+  // demo training from a position: the app sends its GPS; GET reports progress per hospital
+  router.post('/v1/demo/train', (req, res) => {
+    const body = req.body as { origin?: unknown; minutes?: unknown }
+    if (!validLatLon(body?.origin)) {
+      res.status(422).json({ detail: 'origin must be [lat, lon]' })
+      return
+    }
+    const minutes = Math.min(120, Math.max(1, Math.round(Number(body.minutes ?? 30)) || 30))
+    try {
+      const o = snapOrThrow(state.G, body.origin, 'Start')
+      res.json(state.trainer.start(state.G, o, body.origin, state.hospitals, state.preds.get(0)!, weather.getRainMmH(), state.bmtc, minutes))
+    } catch (err) {
+      res.status(err instanceof ApiError ? err.status : 422).json({ detail: err instanceof Error ? err.message : 'Training failed' })
+    }
+  })
+
+  router.get('/v1/demo/train', (_req, res) => {
+    res.json(state.trainer.status())
   })
 
   router.get('/v1/hospitals', async (req, res) => {

@@ -20,6 +20,7 @@ async function start() {
     weather,
     () => state.G,
     () => state.preds.get(0)!,
+    () => state.bmtc,
   )
 
   app.use(backendRouter)

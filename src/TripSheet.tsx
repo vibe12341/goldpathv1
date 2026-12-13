@@ -22,10 +22,10 @@ type Props = {
   patient?: string | null
 }
 
-/** Contract rule: badge anything that isn't fresh live data. */
+/** Live, stale, or otherwise just "traffic considered" (the crew asked not to see simulated/historical). */
 export function DataBadge({ route }: { route: RouteResponse }) {
   if (route.data_source === 'live' && !route.stale) return <Badge variant="success">Live traffic</Badge>
-  return <Badge variant="warning">{route.stale ? 'Stale traffic data' : `${route.data_source[0].toUpperCase()}${route.data_source.slice(1)} traffic`}</Badge>
+  return route.stale ? <Badge variant="warning">Stale traffic data</Badge> : <Badge variant="info">Traffic considered</Badge>
 }
 
 function useNow(everyMs: number) {
